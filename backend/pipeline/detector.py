@@ -1,5 +1,7 @@
 import gc
-from typing import Dict, List, Tuple
+import os
+import time
+from typing import Callable, Dict, List, Optional, Tuple
 import torch
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
@@ -8,6 +10,15 @@ def resolve_device(device_pref: str) -> str:
     if device_pref == "auto":
         return "cuda" if torch.cuda.is_available() else "cpu"
     return device_pref
+
+
+def _configure_cpu_threads() -> None:
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    os.environ.setdefault("MKL_NUM_THREADS", "1")
+    try:
+        torch.set_num_threads(1)
+    except Exception:
+        pass
 
 
 def _find_ai_idx(model) -> int:
@@ -53,6 +64,8 @@ class AIDetectorSuite:
         self.fakespot_model_id = fakespot_model
         self.chatgpt_model_id = chatgpt_model
         self.device = resolve_device(device)
+        if self.device == "cpu":
+            _configure_cpu_threads()
         self.low_ram_mode = low_ram_mode
         self.offline_hf = offline_hf
         self._loaded: Dict[str, Tuple[object, object, int]] = {}
@@ -77,20 +90,44 @@ class AIDetectorSuite:
             if self.device == "cuda":
                 torch.cuda.empty_cache()
 
-    def score_many(self, texts: List[str]) -> List[Tuple[float, float]]:
+    def _score_batch(
+        self,
+        key: str,
+        model_id: str,
+        texts: List[str],
+        progress_cb: Optional[Callable[[str], None]] = None,
+    ) -> List[float]:
+        if progress_cb:
+            progress_cb(f"Loading {key} model on {self.device}...")
+        model, tok, ai_idx = self._load(key, model_id)
+        total = len(texts)
+        scores: List[float] = []
+        for idx, txt in enumerate(texts, start=1):
+            scores.append(_score_single(txt, model, tok, ai_idx, self.device))
+            if self.device == "cpu":
+                time.sleep(0)
+            if progress_cb and (idx % 15 == 0 or idx == total):
+                progress_cb(f"Scoring {key}: {idx}/{total} paragraphs...")
+        self._unload_temp(key, model)
+        return scores
+
+    def score_many(
+        self,
+        texts: List[str],
+        fakespot_only: bool = False,
+        progress_cb: Optional[Callable[[str], None]] = None,
+    ) -> List[Tuple[float, float]]:
         """Score a list of texts -> list of (fakespot_pct, chatgpt_pct)."""
         if not texts:
             return []
 
-        m1, t1, i1 = self._load("fakespot", self.fakespot_model_id)
-        f_scores = [_score_single(txt, m1, t1, i1, self.device) for txt in texts]
-        self._unload_temp("fakespot", m1)
-
-        m2, t2, i2 = self._load("chatgpt", self.chatgpt_model_id)
-        c_scores = [_score_single(txt, m2, t2, i2, self.device) for txt in texts]
-        self._unload_temp("chatgpt", m2)
+        f_scores = self._score_batch("fakespot", self.fakespot_model_id, texts, progress_cb)
+        if fakespot_only:
+            c_scores = [0.0] * len(texts)
+        else:
+            c_scores = self._score_batch("chatgpt", self.chatgpt_model_id, texts, progress_cb)
 
         return list(zip(f_scores, c_scores))
 
-    def score_one(self, text: str) -> Tuple[float, float]:
-        return self.score_many([text])[0]
+    def score_one(self, text: str, fakespot_only: bool = False) -> Tuple[float, float]:
+        return self.score_many([text], fakespot_only=fakespot_only)[0]

@@ -48,7 +48,13 @@ class HumanizerPipeline:
             )
         return self._rephraser
 
-    def analyze(self, docx_path: str) -> dict:
+    def analyze(
+        self,
+        docx_path: str,
+        progress_cb: Optional[Callable[[str], None]] = None,
+    ) -> dict:
+        if progress_cb:
+            progress_cb("Extracting paragraphs from .docx...")
         paras: List[DocParagraph] = extract_paragraphs(docx_path, min_words=self.config.min_words)
         uncached_indices: List[int] = []
         uncached_texts: List[str] = []
@@ -62,11 +68,21 @@ class HumanizerPipeline:
                 uncached_indices.append(i)
                 uncached_texts.append(p.text)
 
+        if progress_cb:
+            progress_cb(
+                f"Extracted {len(paras)} paragraphs ({len(paras) - len(uncached_indices)} cached, {len(uncached_indices)} to score)."
+            )
+
         if uncached_texts:
-            new_scores = self.detector.score_many(uncached_texts)
+            new_scores = self.detector.score_many(
+                uncached_texts,
+                fakespot_only=self.config.fakespot_only,
+                progress_cb=progress_cb,
+            )
             for idx, (f_s, c_s) in zip(uncached_indices, new_scores):
                 scores[idx] = (f_s, c_s)
-                self.cache.set(paras[idx].sha256, f_s, c_s)
+                if not self.config.fakespot_only:
+                    self.cache.set(paras[idx].sha256, f_s, c_s)
 
         items = []
         for i, p in enumerate(paras):
@@ -90,7 +106,7 @@ class HumanizerPipeline:
             x
             for x in body
             if x["fakespot_pct"] >= self.config.para_threshold
-            or x["chatgpt_pct"] >= self.config.para_threshold
+            or (not self.config.fakespot_only and x["chatgpt_pct"] >= self.config.para_threshold)
         ]
 
         return {
@@ -115,7 +131,7 @@ class HumanizerPipeline:
         check_only: bool = False,
         progress_cb: Optional[Callable[[str], None]] = None,
     ) -> dict:
-        report = self.analyze(docx_path)
+        report = self.analyze(docx_path, progress_cb=progress_cb)
         items = report["paragraphs"]
         body = [x for x in items if not x["is_ref"]]
 
@@ -126,10 +142,17 @@ class HumanizerPipeline:
             "full_chatgpt": report["full_chatgpt"],
         }
 
-        if check_only or (
+        if progress_cb:
+            progress_cb(
+                f"Baseline body score: fakespot={before['body_fakespot']:.2f}%, chatgpt={before['body_chatgpt']:.2f}%."
+            )
+
+        below_target = (
             report["body_fakespot"] <= self.config.target_score
-            and report["body_chatgpt"] <= self.config.target_score
-        ):
+            and (self.config.fakespot_only or report["body_chatgpt"] <= self.config.target_score)
+        )
+
+        if check_only or below_target:
             if not check_only and os.path.abspath(docx_path) != os.path.abspath(out_path):
                 shutil.copy2(docx_path, out_path)
             return {
@@ -143,30 +166,42 @@ class HumanizerPipeline:
                 "out_path": None if check_only else out_path,
             }
 
-        # Sort failing body paragraphs by worst impact: max(AI%) * words
         candidates_queue = [
             x
             for x in body
             if x["fakespot_pct"] >= self.config.para_threshold
-            or x["chatgpt_pct"] >= self.config.para_threshold
+            or (not self.config.fakespot_only and x["chatgpt_pct"] >= self.config.para_threshold)
         ]
         candidates_queue.sort(
-            key=lambda x: max(x["fakespot_pct"], x["chatgpt_pct"]) * x["words"],
+            key=lambda x: (
+                x["fakespot_pct"]
+                if self.config.fakespot_only
+                else max(x["fakespot_pct"], x["chatgpt_pct"])
+            )
+            * x["words"],
             reverse=True,
         )
 
         rephraser = self._get_rephraser()
         replacements: Dict[int, str] = {}
         rewritten_details = []
+        total_q = len(candidates_queue)
 
-        for item in candidates_queue:
+        for q_idx, item in enumerate(candidates_queue, start=1):
             cur_f = _weighted_avg(body, "fakespot_pct")
             cur_c = _weighted_avg(body, "chatgpt_pct")
-            if cur_f <= self.config.target_score and cur_c <= self.config.target_score:
+            if cur_f <= self.config.target_score and (
+                self.config.fakespot_only or cur_c <= self.config.target_score
+            ):
+                if progress_cb:
+                    progress_cb(f"Target reached early ({cur_f:.2f}% <= {self.config.target_score:.1f}%).")
                 break
 
+            if progress_cb:
+                progress_cb(f"Rephrasing {q_idx}/{total_q} (p_idx={item['p_idx']}, {item['words']}w)...")
+
             orig_text = item["text"]
-            orig_max = max(item["fakespot_pct"], item["chatgpt_pct"])
+            orig_max = item["fakespot_pct"] if self.config.fakespot_only else max(item["fakespot_pct"], item["chatgpt_pct"])
             best_choice = None
             feedback = None
 
@@ -176,12 +211,7 @@ class HumanizerPipeline:
                     feedback = "Return valid JSON with 3 non-empty candidates."
                     continue
 
-                fact_valid = []
-                for c in cands:
-                    ok, missing = check_fact_lock(orig_text, c)
-                    if ok:
-                        fact_valid.append(c)
-
+                fact_valid = [c for c in cands if check_fact_lock(orig_text, c)[0]]
                 if not fact_valid:
                     feedback = "Preserve every number, percentage, year, and citation exactly."
                     continue
@@ -194,9 +224,12 @@ class HumanizerPipeline:
                     feedback = "Stay closer to the original meaning without adding or dropping ideas."
                     continue
 
-                det_scores = self.detector.score_many([c for c, _ in sem_valid])
+                det_scores = self.detector.score_many(
+                    [c for c, _ in sem_valid],
+                    fakespot_only=self.config.fakespot_only,
+                )
                 scored = [
-                    (c, s, f_s, c_s, max(f_s, c_s))
+                    (c, s, f_s, c_s, f_s if self.config.fakespot_only else max(f_s, c_s))
                     for (c, s), (f_s, c_s) in zip(sem_valid, det_scores)
                 ]
                 scored.sort(key=lambda t: t[4])
@@ -205,7 +238,9 @@ class HumanizerPipeline:
                 if best_choice is None or top[4] < best_choice[4]:
                     best_choice = top
 
-                if top[2] < self.config.para_threshold and top[3] < self.config.para_threshold:
+                if top[2] < self.config.para_threshold and (
+                    self.config.fakespot_only or top[3] < self.config.para_threshold
+                ):
                     break
                 feedback = "Use shorter, plainer, less symmetrical sentences."
 
@@ -217,7 +252,8 @@ class HumanizerPipeline:
                 item["fakespot_pct"] = new_f
                 item["chatgpt_pct"] = new_c
                 item["sha256"] = sha256_text(new_text)
-                self.cache.set(item["sha256"], new_f, new_c)
+                if not self.config.fakespot_only:
+                    self.cache.set(item["sha256"], new_f, new_c)
                 replacements[item["p_idx"]] = new_text
                 rewritten_details.append(
                     {
@@ -230,8 +266,7 @@ class HumanizerPipeline:
                 )
                 if progress_cb:
                     progress_cb(
-                        f"p_idx={item['p_idx']} ({item['section'][:24]}): "
-                        f"fakespot={new_f:.1f}%, chatgpt={new_c:.1f}%, sim={sim:.3f}"
+                        f"  -> p_idx={item['p_idx']}: fakespot={new_f:.1f}%, chatgpt={new_c:.1f}%, sim={sim:.3f}"
                     )
 
         apply_replacements(docx_path, out_path, replacements)

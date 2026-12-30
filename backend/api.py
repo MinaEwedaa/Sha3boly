@@ -5,12 +5,14 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Optional
 
+import torch
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
 from pipeline import HumanizerPipeline, PipelineConfig
+from pipeline.detector import resolve_device
 
 load_dotenv()
 
@@ -18,6 +20,9 @@ MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 MAX_RETAINED_JOBS = 20
 
 LOW_RAM_MODE = os.getenv("LOW_RAM_MODE", "false").lower() == "true"
+if LOW_RAM_MODE:
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    os.environ.setdefault("MKL_NUM_THREADS", "1")
 CACHE_PATH = os.getenv("CACHE_PATH", "pipeline_cache.sqlite")
 OFFLINE_HF = os.getenv("HF_HUB_OFFLINE", "0") == "1"
 ALLOWED_ORIGINS = [
@@ -57,6 +62,7 @@ def _run_job(job_id: str) -> None:
         target_score=job["target_score"],
         para_threshold=job["para_threshold"],
         low_ram_mode=LOW_RAM_MODE,
+        fakespot_only=job["fakespot_only"],
         cache_path=CACHE_PATH,
         offline_hf=OFFLINE_HF,
     )
@@ -80,8 +86,11 @@ def _run_job(job_id: str) -> None:
 
 @app.get("/health")
 def health() -> dict:
+    dev = resolve_device("auto")
     return {
         "status": "ok",
+        "device": dev,
+        "gpu_name": torch.cuda.get_device_name(0) if dev == "cuda" else None,
         "low_ram_mode": LOW_RAM_MODE,
         "has_server_api_key": bool(
             os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
@@ -95,6 +104,7 @@ async def create_job(
     mode: str = Form("humanize"),
     target_score: float = Form(18.0),
     para_threshold: float = Form(20.0),
+    fakespot_only: bool = Form(False),
     api_key: Optional[str] = Form(None),
 ) -> dict:
     if mode not in ("check", "humanize"):
@@ -131,6 +141,7 @@ async def create_job(
         "mode": mode,
         "target_score": float(target_score),
         "para_threshold": float(para_threshold),
+        "fakespot_only": bool(fakespot_only),
         "api_key": api_key.strip() if api_key else None,
         "work_dir": work_dir,
         "input_path": in_path,

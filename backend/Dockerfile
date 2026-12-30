@@ -5,6 +5,8 @@ WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     LOW_RAM_MODE=true \
+    OMP_NUM_THREADS=1 \
+    MKL_NUM_THREADS=1 \
     CACHE_PATH=/app/data/pipeline_cache.sqlite \
     HF_HOME=/app/hf_cache
 

@@ -12,6 +12,7 @@ class PipelineConfig:
     max_retries: int = 2
     device: str = "auto"
     low_ram_mode: bool = False
+    fakespot_only: bool = False
     cache_path: str = "pipeline_cache.sqlite"
     offline_hf: bool = False
     min_words: int = 12

@@ -18,6 +18,7 @@ def main():
     parser.add_argument("--max-retries", type=int, default=2, help="Max retries per paragraph")
     parser.add_argument("--cache", default="pipeline_cache.sqlite", help="SQLite cache file path")
     parser.add_argument("--low-ram", action="store_true", help="Sequential model loading for low-RAM CPUs")
+    parser.add_argument("--fakespot-only", action="store_true", help="Run Fakespot detector only (2x faster)")
     parser.add_argument("--offline-hf", action="store_true", help="Use locally cached Hugging Face models only")
     parser.add_argument("--check-only", action="store_true", help="Only score the document without calling Gemini")
     parser.add_argument("--report-json", default=None, help="Optional path to save JSON report")
@@ -34,6 +35,7 @@ def main():
         min_cosine_sim=args.min_sim,
         max_retries=args.max_retries,
         low_ram_mode=args.low_ram,
+        fakespot_only=args.fakespot_only,
         cache_path=args.cache,
         offline_hf=args.offline_hf,
     )

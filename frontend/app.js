@@ -6,6 +6,7 @@ const submitBtn = document.getElementById("submitBtn");
 const apiBaseInput = document.getElementById("apiBase");
 const apiKeyInput = document.getElementById("apiKey");
 const targetScoreInput = document.getElementById("targetScore");
+const fakespotOnlyInput = document.getElementById("fakespotOnly");
 
 const statusCard = document.getElementById("statusCard");
 const statusText = document.getElementById("statusText");
@@ -56,6 +57,7 @@ async function pollJob(apiBase, jobId) {
 
     statusText.textContent = data.status;
     logBox.textContent = (data.logs || []).join("\n") || "Processing...";
+    logBox.scrollTop = logBox.scrollHeight;
 
     if (data.status === "completed") {
       renderResult(apiBase, data);
@@ -99,6 +101,7 @@ jobForm.addEventListener("submit", async (e) => {
   form.append("file", selectedFile);
   form.append("mode", mode);
   form.append("target_score", targetScoreInput.value || "18");
+  form.append("fakespot_only", fakespotOnlyInput.checked ? "true" : "false");
   if (apiKeyInput.value.trim()) {
     form.append("api_key", apiKeyInput.value.trim());
   }
