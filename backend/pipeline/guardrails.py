@@ -1,0 +1,94 @@
+import gc
+import re
+from collections import Counter
+from typing import List, Tuple
+import torch
+import torch.nn.functional as F
+from transformers import AutoModel, AutoTokenizer
+
+from .detector import resolve_device
+
+_NUM_RE = re.compile(r"\b\d+(?:[.,]\d+)*%?\b")
+_BRACKET_CITE_RE = re.compile(r"\[\d+(?:\s*[-–,]\s*\d+)*\]")
+_AUTHOR_YEAR_RE = re.compile(r"\([A-Z][A-Za-z\s.&'-]+,\s*\d{4}[a-z]?\)")
+_ARABIC_RE = re.compile(r"[\u0600-\u06FF]+")
+
+
+def extract_fact_tokens(text: str) -> dict:
+    """Extract numeric tokens, citations, and Arabic words that must survive rephrasing."""
+    return {
+        "numbers": Counter(_NUM_RE.findall(text)),
+        "bracket_cites": Counter(_BRACKET_CITE_RE.findall(text)),
+        "author_cites": Counter(_AUTHOR_YEAR_RE.findall(text)),
+        "arabic": Counter(_ARABIC_RE.findall(text)),
+    }
+
+
+def check_fact_lock(original: str, candidate: str) -> Tuple[bool, List[str]]:
+    """Verify that all numbers, citations, and Arabic terms in original appear in candidate."""
+    orig = extract_fact_tokens(original)
+    cand = extract_fact_tokens(candidate)
+    missing: List[str] = []
+
+    for group_name in ("bracket_cites", "author_cites", "numbers", "arabic"):
+        for token, count in orig[group_name].items():
+            if cand[group_name][token] < count:
+                missing.append(f"{group_name}:{token}")
+
+    return (len(missing) == 0), missing
+
+
+class SemanticChecker:
+    """Local multilingual-e5-base cosine similarity check (0 API tokens)."""
+
+    def __init__(
+        self,
+        model_id: str = "intfloat/multilingual-e5-base",
+        device: str = "auto",
+        low_ram_mode: bool = False,
+        offline_hf: bool = False,
+    ):
+        self.model_id = model_id
+        self.device = resolve_device(device)
+        self.low_ram_mode = low_ram_mode
+        self.offline_hf = offline_hf
+        self._model = None
+        self._tok = None
+
+    def _ensure_loaded(self):
+        if self._model is not None and self._tok is not None:
+            return self._model, self._tok
+        tok = AutoTokenizer.from_pretrained(self.model_id, local_files_only=self.offline_hf)
+        model = AutoModel.from_pretrained(self.model_id, local_files_only=self.offline_hf).to(self.device)
+        model.eval()
+        if not self.low_ram_mode:
+            self._model = model
+            self._tok = tok
+        return model, tok
+
+    def _embed(self, texts: List[str]) -> torch.Tensor:
+        model, tok = self._ensure_loaded()
+        prefixed = [f"passage: {t}" for t in texts]
+        inp = tok(prefixed, padding=True, truncation=True, max_length=512, return_tensors="pt").to(self.device)
+        with torch.no_grad():
+            out = model(**inp)
+            mask = inp["attention_mask"].unsqueeze(-1).expand(out.last_hidden_state.size()).float()
+            pooled = torch.sum(out.last_hidden_state * mask, dim=1) / torch.clamp(mask.sum(dim=1), min=1e-9)
+            normed = F.normalize(pooled, p=2, dim=1)
+        if self.low_ram_mode:
+            del model
+            gc.collect()
+            if self.device == "cuda":
+                torch.cuda.empty_cache()
+        return normed
+
+    def similarities(self, original: str, candidates: List[str]) -> List[float]:
+        if not candidates:
+            return []
+        embs = self._embed([original] + candidates)
+        orig_emb = embs[0:1]
+        cand_embs = embs[1:]
+        sims = torch.matmul(cand_embs, orig_emb.T).squeeze(-1).tolist()
+        if isinstance(sims, float):
+            sims = [sims]
+        return [round(float(s), 4) for s in sims]

@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Doc Humanizer</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <main class="container">
+    <header>
+      <h1>Doc Humanizer</h1>
+      <p class="subtitle">Check AI detection scores &amp; selectively rewrite only flagged paragraphs.</p>
+    </header>
+
+    <section class="card">
+      <form id="jobForm">
+        <label class="dropzone" id="dropzone" for="fileInput">
+          <input type="file" id="fileInput" accept=".docx" hidden />
+          <span id="fileLabel">Drop a <strong>.docx</strong> file here or click to browse</span>
+        </label>
+
+        <div class="row">
+          <div class="field">
+            <span class="label">Mode</span>
+            <div class="radio-group">
+              <label><input type="radio" name="mode" value="check" /> Check Score Only (0 tokens)</label>
+              <label><input type="radio" name="mode" value="humanize" checked /> Check &amp; Humanize</label>
+            </div>
+          </div>
+
+          <div class="field small">
+            <label class="label" for="targetScore">Target Body AI %</label>
+            <input type="number" id="targetScore" value="18" min="5" max="50" step="1" />
+          </div>
+        </div>
+
+        <details class="settings">
+          <summary>Backend &amp; API Key Settings</summary>
+          <div class="settings-body">
+            <div class="field">
+              <label class="label" for="apiBase">Backend API URL (Railway or Local)</label>
+              <input type="url" id="apiBase" placeholder="http://127.0.0.1:8000" />
+            </div>
+            <div class="field">
+              <label class="label" for="apiKey">Gemini API Key (optional if set on server)</label>
+              <input type="password" id="apiKey" placeholder="Leave blank to use server key" />
+            </div>
+          </div>
+        </details>
+
+        <button type="submit" id="submitBtn" disabled>Run Pipeline</button>
+      </form>
+    </section>
+
+    <section class="card hidden" id="statusCard">
+      <div class="status-header">
+        <strong>Status:</strong> <span id="statusText">queued</span>
+      </div>
+      <pre id="logBox" class="logs"></pre>
+    </section>
+
+    <section class="card hidden" id="resultCard">
+      <h2>Results</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Detector</th>
+            <th>Before</th>
+            <th>After</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Fakespot RoBERTa</td>
+            <td id="beforeFakespot">-</td>
+            <td id="afterFakespot">-</td>
+          </tr>
+          <tr>
+            <td>ChatGPT Detector</td>
+            <td id="beforeChatgpt">-</td>
+            <td id="afterChatgpt">-</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="meta-grid">
+        <div><span>Cache:</span> <strong id="cacheMeta">-</strong></div>
+        <div><span>Rewritten:</span> <strong id="rewrittenMeta">-</strong></div>
+        <div><span>Gemini Usage:</span> <strong id="usageMeta">-</strong></div>
+      </div>
+
+      <a id="downloadBtn" class="btn-download hidden" href="#" download>Download Humanized .docx</a>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
