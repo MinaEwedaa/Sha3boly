@@ -7,7 +7,8 @@ from transformers import AutoModel, AutoTokenizer
 
 from .detector import resolve_device
 
-_NUM_RE = re.compile(r"\b\d+(?:[.,]\d+)*%?\b")
+# Lock percentages, decimals, years/2+ digit numbers, and comma-formatted numbers (skip single-digit 1..9 so "five" vs "5" doesn't reject)
+_NUM_RE = re.compile(r"\b(?:\d+[.,]\d+%?|\d+%|\d{1,3}(?:,\d{3})+|\d{2,})\b")
 _BRACKET_CITE_RE = re.compile(r"\[\d+(?:\s*[-–,]\s*\d+)*\]")
 _AUTHOR_YEAR_RE = re.compile(r"\([A-Z][A-Za-z\s.&'-]+,\s*\d{4}[a-z]?\)")
 _ARABIC_RE = re.compile(r"[\u0600-\u06FF]+")

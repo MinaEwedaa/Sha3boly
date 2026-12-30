@@ -62,8 +62,9 @@ class HumanizerPipeline:
 
         for i, p in enumerate(paras):
             cached = self.cache.get(p.sha256)
-            if cached is not None:
-                scores[i] = cached
+            if cached is not None and (self.config.fakespot_only or cached[1] >= 0.0):
+                f_s, c_s = cached
+                scores[i] = (f_s, 0.0 if self.config.fakespot_only else c_s)
             else:
                 uncached_indices.append(i)
                 uncached_texts.append(p.text)
@@ -81,8 +82,8 @@ class HumanizerPipeline:
             )
             for idx, (f_s, c_s) in zip(uncached_indices, new_scores):
                 scores[idx] = (f_s, c_s)
-                if not self.config.fakespot_only:
-                    self.cache.set(paras[idx].sha256, f_s, c_s)
+                cache_c = -1.0 if self.config.fakespot_only else c_s
+                self.cache.set(paras[idx].sha256, f_s, cache_c)
 
         items = []
         for i, p in enumerate(paras):
@@ -123,6 +124,90 @@ class HumanizerPipeline:
             "flagged_words": sum(x["words"] for x in flagged),
             "paragraphs": items,
         }
+
+    def _rewrite_item(
+        self,
+        item: dict,
+        rephraser: GeminiRephraser,
+        progress_cb: Optional[Callable[[str], None]] = None,
+        force_strong_model: bool = False,
+    ) -> Optional[Tuple[str, float, float, float]]:
+        orig_text = item["text"]
+        orig_max = item["fakespot_pct"] if self.config.fakespot_only else max(item["fakespot_pct"], item["chatgpt_pct"])
+        best_choice = None
+        feedback = None
+        n_cands = 2 if item["words"] > 180 else 3
+
+        for attempt in range(self.config.max_retries + 1):
+            use_model = (
+                self.config.escalation_model
+                if (force_strong_model or attempt >= 1)
+                else self.config.gemini_model
+            )
+            source_text = best_choice[0] if best_choice is not None else orig_text
+            cands = rephraser.generate_candidates(
+                source_text,
+                n=n_cands,
+                feedback=feedback,
+                model_override=use_model,
+            )
+            if not cands:
+                feedback = "Return ONLY valid JSON with non-empty strings in 'candidates'."
+                if progress_cb:
+                    progress_cb(f"  [retry {attempt+1}: json_parse on {use_model}]")
+                continue
+
+            fact_valid = []
+            last_missing = []
+            for c in cands:
+                ok, missing = check_fact_lock(orig_text, c)
+                if ok:
+                    fact_valid.append(c)
+                else:
+                    last_missing = missing
+
+            if not fact_valid:
+                feedback = f"Preserve these exact tokens: {', '.join(last_missing[:6])}."
+                if progress_cb:
+                    progress_cb(f"  [retry {attempt+1}: fact_lock ({', '.join(last_missing[:3])})]")
+                continue
+
+            sims = self.semantic.similarities(orig_text, fact_valid)
+            sem_valid = [
+                (c, s) for c, s in zip(fact_valid, sims) if s >= self.config.min_cosine_sim
+            ]
+            if not sem_valid:
+                feedback = "Keep the same core meaning while changing sentence structure."
+                if progress_cb:
+                    progress_cb(f"  [retry {attempt+1}: sim<{self.config.min_cosine_sim}]")
+                continue
+
+            det_scores = self.detector.score_many(
+                [c for c, _ in sem_valid],
+                fakespot_only=self.config.fakespot_only,
+            )
+            scored = [
+                (c, s, f_s, c_s, f_s if self.config.fakespot_only else max(f_s, c_s))
+                for (c, s), (f_s, c_s) in zip(sem_valid, det_scores)
+            ]
+            scored.sort(key=lambda t: t[4])
+            top = scored[0]
+
+            if best_choice is None or top[4] < best_choice[4]:
+                best_choice = top
+
+            if top[2] < self.config.para_threshold and (
+                self.config.fakespot_only or top[3] < self.config.para_threshold
+            ):
+                break
+            feedback = (
+                f"Previous best still scored {top[4]:.1f}% AI. Break long sentences into short, blunt "
+                f"10-15 word statements, remove transitional phrases, and change every sentence opener."
+            )
+
+        if best_choice is not None and best_choice[4] < orig_max:
+            return best_choice[0], best_choice[1], best_choice[2], best_choice[3]
+        return None
 
     def humanize(
         self,
@@ -200,60 +285,16 @@ class HumanizerPipeline:
             if progress_cb:
                 progress_cb(f"Rephrasing {q_idx}/{total_q} (p_idx={item['p_idx']}, {item['words']}w)...")
 
-            orig_text = item["text"]
-            orig_max = item["fakespot_pct"] if self.config.fakespot_only else max(item["fakespot_pct"], item["chatgpt_pct"])
-            best_choice = None
-            feedback = None
-
-            for attempt in range(self.config.max_retries + 1):
-                cands = rephraser.generate_candidates(orig_text, n=3, feedback=feedback)
-                if not cands:
-                    feedback = "Return valid JSON with 3 non-empty candidates."
-                    continue
-
-                fact_valid = [c for c in cands if check_fact_lock(orig_text, c)[0]]
-                if not fact_valid:
-                    feedback = "Preserve every number, percentage, year, and citation exactly."
-                    continue
-
-                sims = self.semantic.similarities(orig_text, fact_valid)
-                sem_valid = [
-                    (c, s) for c, s in zip(fact_valid, sims) if s >= self.config.min_cosine_sim
-                ]
-                if not sem_valid:
-                    feedback = "Stay closer to the original meaning without adding or dropping ideas."
-                    continue
-
-                det_scores = self.detector.score_many(
-                    [c for c, _ in sem_valid],
-                    fakespot_only=self.config.fakespot_only,
-                )
-                scored = [
-                    (c, s, f_s, c_s, f_s if self.config.fakespot_only else max(f_s, c_s))
-                    for (c, s), (f_s, c_s) in zip(sem_valid, det_scores)
-                ]
-                scored.sort(key=lambda t: t[4])
-                top = scored[0]
-
-                if best_choice is None or top[4] < best_choice[4]:
-                    best_choice = top
-
-                if top[2] < self.config.para_threshold and (
-                    self.config.fakespot_only or top[3] < self.config.para_threshold
-                ):
-                    break
-                feedback = "Use shorter, plainer, less symmetrical sentences."
-
-            if best_choice is not None and best_choice[4] < orig_max:
-                new_text, sim, new_f, new_c, _ = best_choice
-                new_words = len(new_text.split())
+            res = self._rewrite_item(item, rephraser, progress_cb=progress_cb)
+            if res is not None:
+                new_text, sim, new_f, new_c = res
                 item["text"] = new_text
-                item["words"] = new_words
+                item["words"] = len(new_text.split())
                 item["fakespot_pct"] = new_f
                 item["chatgpt_pct"] = new_c
                 item["sha256"] = sha256_text(new_text)
-                if not self.config.fakespot_only:
-                    self.cache.set(item["sha256"], new_f, new_c)
+                cache_c = -1.0 if self.config.fakespot_only else new_c
+                self.cache.set(item["sha256"], new_f, cache_c)
                 replacements[item["p_idx"]] = new_text
                 rewritten_details.append(
                     {
@@ -268,6 +309,36 @@ class HumanizerPipeline:
                     progress_cb(
                         f"  -> p_idx={item['p_idx']}: fakespot={new_f:.1f}%, chatgpt={new_c:.1f}%, sim={sim:.3f}"
                     )
+
+        # Second pass if body score is still above target on remaining >= 30% paragraphs
+        cur_f = _weighted_avg(body, "fakespot_pct")
+        if cur_f > self.config.target_score:
+            stubborn = [
+                x
+                for x in body
+                if (x["fakespot_pct"] if self.config.fakespot_only else max(x["fakespot_pct"], x["chatgpt_pct"])) >= 30.0
+            ]
+            stubborn.sort(key=lambda x: x["fakespot_pct"] * x["words"], reverse=True)
+            for item in stubborn:
+                if _weighted_avg(body, "fakespot_pct") <= self.config.target_score:
+                    break
+                if progress_cb:
+                    progress_cb(f"Second pass (p_idx={item['p_idx']}, {item['fakespot_pct']:.1f}%)...")
+                res = self._rewrite_item(item, rephraser, progress_cb=progress_cb, force_strong_model=True)
+                if res is not None:
+                    new_text, sim, new_f, new_c = res
+                    item["text"] = new_text
+                    item["words"] = len(new_text.split())
+                    item["fakespot_pct"] = new_f
+                    item["chatgpt_pct"] = new_c
+                    item["sha256"] = sha256_text(new_text)
+                    cache_c = -1.0 if self.config.fakespot_only else new_c
+                    self.cache.set(item["sha256"], new_f, cache_c)
+                    replacements[item["p_idx"]] = new_text
+                    if progress_cb:
+                        progress_cb(
+                            f"  -> p_idx={item['p_idx']}: fakespot={new_f:.1f}%, chatgpt={new_c:.1f}%, sim={sim:.3f}"
+                        )
 
         apply_replacements(docx_path, out_path, replacements)
 

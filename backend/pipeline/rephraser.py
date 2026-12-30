@@ -7,14 +7,18 @@ from google import genai
 
 
 _SYSTEM_INSTRUCTION = (
-    "You are an academic editor rewriting AI-sounding paragraphs into plain, direct, "
-    "human-written technical prose. Preserve 100% of facts, numbers, percentages, dates, "
-    "app names, Arabic text, technical terms, and every citation exactly as written "
-    "([N], (Author, Year), Author (Year)). "
-    "Avoid em-dashes, generic transitions (Furthermore, Moreover, Additionally, Overall, "
-    "In conclusion, It is worth noting), and buzzwords (delve, leverage, utilize, "
-    "comprehensive, robust, seamless, pivotal, foster, enhance, streamline). "
-    "Break overly symmetrical multi-clause sentences into direct statements and vary sentence length naturally."
+    "You are a technical editor rewriting AI-sounding text so it passes strict AI detectors "
+    "(like RoBERTa-based classifiers) while keeping 100% of the factual meaning. "
+    "Rules:\n"
+    "1. Preserve EVERY citation ([N], (Author, Year), Author (Year)), percentage, decimal, year, "
+    "multi-digit number, app name, and Arabic term.\n"
+    "2. Do NOT just swap synonyms while keeping the same sentence skeleton. Completely restructure "
+    "sentence openings, clause order, and rhythm.\n"
+    "3. Cut generic AI framing ('Today, most people...', 'The proposed app aims to...', "
+    "'Having all these features...', 'It is important to note', 'Furthermore', 'Moreover', 'Overall').\n"
+    "4. Avoid em-dashes and balanced 3-item parallel lists.\n"
+    "5. Write plain, direct, slightly terse engineering/research prose—mix short 8–12 word statements "
+    "with specific factual sentences."
 )
 
 
@@ -38,7 +42,7 @@ def _parse_candidates(raw_text: str) -> List[str]:
 
 
 class GeminiRephraser:
-    """Best-of-3 rephraser using the official google-genai Interactions API."""
+    """Best-of-N rephraser using the official google-genai Interactions API."""
 
     def __init__(self, model: str = "gemini-3.5-flash-lite", api_key: Optional[str] = None):
         key = api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
@@ -53,18 +57,28 @@ class GeminiRephraser:
         text: str,
         n: int = 3,
         feedback: Optional[str] = None,
+        model_override: Optional[str] = None,
     ) -> List[str]:
         target_words = len(text.split())
-        extra = f"\nPrevious attempt note: {feedback}\n" if feedback else ""
+        extra = f"\nRetry guidance: {feedback}\n" if feedback else ""
+        style_guide = (
+            "Make the variants genuinely different in structure:\n"
+            "- Variant 1: Terse, matter-of-fact engineering notes (short direct sentences, no intro fluff).\n"
+            "- Variant 2: Active-voice ('We...') research prose starting sentences with the method, author, or metric.\n"
+        )
+        if n >= 3:
+            style_guide += "- Variant 3: Inverted clause order—lead with the concrete limitation, result, or number.\n"
+
         prompt = (
-            f"Rewrite the paragraph below into {n} distinct natural human-authored variants. "
-            f"Keep each variant around {target_words} words (+/-15%). "
-            f"Return ONLY valid JSON matching: {{\"candidates\": [\"...\", \"...\", \"...\"]}}."
+            f"Rewrite the paragraph below into {n} structurally distinct human-authored variants. "
+            f"Keep each variant around {target_words} words (+/-20%).\n"
+            f"{style_guide}"
+            f"Return ONLY valid JSON matching: {{\"candidates\": [...]}}."
             f"{extra}\n\nParagraph:\n{text}"
         )
 
         interaction = self.client.interactions.create(
-            model=self.model,
+            model=model_override or self.model,
             input=prompt,
             system_instruction=_SYSTEM_INSTRUCTION,
             store=False,
@@ -73,8 +87,16 @@ class GeminiRephraser:
 
         usage_obj = getattr(interaction, "usage", None)
         if usage_obj is not None:
-            self.usage.input_tokens += int(getattr(usage_obj, "total_input_tokens", 0) or getattr(usage_obj, "input_tokens", 0) or 0)
-            self.usage.output_tokens += int(getattr(usage_obj, "total_output_tokens", 0) or getattr(usage_obj, "output_tokens", 0) or 0)
+            self.usage.input_tokens += int(
+                getattr(usage_obj, "total_input_tokens", 0)
+                or getattr(usage_obj, "input_tokens", 0)
+                or 0
+            )
+            self.usage.output_tokens += int(
+                getattr(usage_obj, "total_output_tokens", 0)
+                or getattr(usage_obj, "output_tokens", 0)
+                or 0
+            )
 
         out_text = getattr(interaction, "output_text", None) or ""
         if not out_text:

@@ -8,8 +8,9 @@ class PipelineConfig:
     target_score: float = 18.0
     para_threshold: float = 20.0
     gemini_model: str = "gemini-3.5-flash-lite"
-    min_cosine_sim: float = 0.86
-    max_retries: int = 2
+    escalation_model: str = "gemini-4-hydrogen"
+    min_cosine_sim: float = 0.82
+    max_retries: int = 3
     device: str = "auto"
     low_ram_mode: bool = False
     fakespot_only: bool = False
