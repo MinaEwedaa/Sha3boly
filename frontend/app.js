@@ -3,8 +3,6 @@ const dropzone = document.getElementById("dropzone");
 const fileLabel = document.getElementById("fileLabel");
 const jobForm = document.getElementById("jobForm");
 const submitBtn = document.getElementById("submitBtn");
-const apiBaseInput = document.getElementById("apiBase");
-const apiKeyInput = document.getElementById("apiKey");
 const targetScoreInput = document.getElementById("targetScore");
 const fakespotOnlyInput = document.getElementById("fakespotOnly");
 
@@ -15,11 +13,7 @@ const logBox = document.getElementById("logBox");
 const resultCard = document.getElementById("resultCard");
 const downloadBtn = document.getElementById("downloadBtn");
 
-const DEFAULT_API = "https://sha3boly-backend-production.up.railway.app";
-apiBaseInput.value = localStorage.getItem("humanizer_api_base") || DEFAULT_API;
-apiBaseInput.addEventListener("change", () => {
-  localStorage.setItem("humanizer_api_base", apiBaseInput.value.trim().replace(/\/+$/, ""));
-});
+const API_BASE = "https://cricket-witnesses-seven-uri.trycloudflare.com";
 
 let selectedFile = null;
 
@@ -45,13 +39,9 @@ dropzone.addEventListener("drop", (e) => {
   if (e.dataTransfer.files.length) setFile(e.dataTransfer.files[0]);
 });
 
-function getApiBase() {
-  return (apiBaseInput.value.trim() || DEFAULT_API).replace(/\/+$/, "");
-}
-
-async function pollJob(apiBase, jobId) {
+async function pollJob(jobId) {
   while (true) {
-    const res = await fetch(`${apiBase}/api/jobs/${jobId}`);
+    const res = await fetch(`${API_BASE}/api/jobs/${jobId}`);
     if (!res.ok) throw new Error(`Status check failed (${res.status})`);
     const data = await res.json();
 
@@ -60,7 +50,7 @@ async function pollJob(apiBase, jobId) {
     logBox.scrollTop = logBox.scrollHeight;
 
     if (data.status === "completed") {
-      renderResult(apiBase, data);
+      renderResult(data);
       return;
     }
     if (data.status === "failed") {
@@ -70,7 +60,7 @@ async function pollJob(apiBase, jobId) {
   }
 }
 
-function renderResult(apiBase, data) {
+function renderResult(data) {
   const r = data.result;
   document.getElementById("beforeFakespot").textContent = `${r.before.body_fakespot.toFixed(2)}%`;
   document.getElementById("afterFakespot").textContent = `${r.after.body_fakespot.toFixed(2)}%`;
@@ -83,7 +73,7 @@ function renderResult(apiBase, data) {
   document.getElementById("usageMeta").textContent = `${u.api_calls} calls (${u.input_tokens} in / ${u.output_tokens} out)`;
 
   if (data.download_ready) {
-    downloadBtn.href = `${apiBase}/api/jobs/${data.job_id}/download`;
+    downloadBtn.href = `${API_BASE}/api/jobs/${data.job_id}/download`;
     downloadBtn.classList.remove("hidden");
   } else {
     downloadBtn.classList.add("hidden");
@@ -95,16 +85,12 @@ jobForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   if (!selectedFile) return;
 
-  const apiBase = getApiBase();
   const mode = document.querySelector('input[name="mode"]:checked').value;
   const form = new FormData();
   form.append("file", selectedFile);
   form.append("mode", mode);
   form.append("target_score", targetScoreInput.value || "18");
   form.append("fakespot_only", fakespotOnlyInput.checked ? "true" : "false");
-  if (apiKeyInput.value.trim()) {
-    form.append("api_key", apiKeyInput.value.trim());
-  }
 
   submitBtn.disabled = true;
   resultCard.classList.add("hidden");
@@ -113,10 +99,10 @@ jobForm.addEventListener("submit", async (e) => {
   logBox.textContent = "";
 
   try {
-    const res = await fetch(`${apiBase}/api/jobs`, { method: "POST", body: form });
+    const res = await fetch(`${API_BASE}/api/jobs`, { method: "POST", body: form });
     const payload = await res.json();
     if (!res.ok) throw new Error(payload.detail || `Upload failed (${res.status})`);
-    await pollJob(apiBase, payload.job_id);
+    await pollJob(payload.job_id);
   } catch (err) {
     statusText.textContent = "error";
     logBox.textContent = err.message;
