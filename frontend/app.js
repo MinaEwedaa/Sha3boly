@@ -14,7 +14,7 @@ const logBox = document.getElementById("logBox");
 const resultCard = document.getElementById("resultCard");
 const downloadBtn = document.getElementById("downloadBtn");
 
-const DEFAULT_API = "http://127.0.0.1:8000";
+const DEFAULT_API = "https://sha3boly-backend-production.up.railway.app";
 apiBaseInput.value = localStorage.getItem("humanizer_api_base") || DEFAULT_API;
 apiBaseInput.addEventListener("change", () => {
   localStorage.setItem("humanizer_api_base", apiBaseInput.value.trim().replace(/\/+$/, ""));
