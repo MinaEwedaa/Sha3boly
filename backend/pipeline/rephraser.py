@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import time
 from dataclasses import dataclass
 from typing import List, Optional
 from google import genai
@@ -77,12 +78,36 @@ class GeminiRephraser:
             f"{extra}\n\nParagraph:\n{text}"
         )
 
-        interaction = self.client.interactions.create(
-            model=model_override or self.model,
-            input=prompt,
-            system_instruction=_SYSTEM_INSTRUCTION,
-            store=False,
-        )
+        primary = model_override or self.model
+        fallback_chain = []
+        for m in (primary, "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
+            if m not in fallback_chain:
+                fallback_chain.append(m)
+
+        interaction = None
+        last_exc = None
+        for idx, m in enumerate(fallback_chain):
+            try:
+                interaction = self.client.interactions.create(
+                    model=m,
+                    input=prompt,
+                    system_instruction=_SYSTEM_INSTRUCTION,
+                    store=False,
+                )
+                break
+            except Exception as exc:
+                msg = str(exc).lower()
+                is_transient = any(
+                    k in msg for k in ("503", "429", "service_unavailable", "high demand", "overloaded", "unavailable", "rate")
+                )
+                last_exc = exc
+                if is_transient and idx < len(fallback_chain) - 1:
+                    time.sleep(1.5)
+                    continue
+                raise
+
+        if interaction is None and last_exc is not None:
+            raise last_exc
         self.usage.api_calls += 1
 
         usage_obj = getattr(interaction, "usage", None)
